@@ -6,27 +6,33 @@ from datetime import datetime
 import json
 import os
 import time
+from collections import deque
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
-BASE = Path("/home/so-dawg/Documents/School/test-ksl")
-SAVE_DIR = BASE / "captured_landmarks"
-BASE_RAW_DIR = BASE / "raw_videos"
-BASE_SPLIT_DIR = BASE / "split_videos"
+BASE = Path("/home/so-dawg/Projects/k21/")
+SAVE_DIR = BASE / "Data/captured_landmarks"
+BASE_RAW_DIR = BASE / "Data/raw_videos"
+BASE_SPLIT_DIR = BASE / "Data/split_videos"
 
 # Camera settings
-CAMERA_WIDTH = 640
-CAMERA_HEIGHT = 480
+CAMERA_WIDTH = 1280
+CAMERA_HEIGHT = 720
+CAMERA_FPS = 30
+CAMERA_FOURCC = "MJPG"  # camera format: compressed, fits USB 2.0 at 720p
+CAMERA_INDEX_PREFERENCE = [2, 0, 1]  # Brio first, then built-in
 
 # Display settings
 DISPLAY_WIDTH = 1600
 DISPLAY_HEIGHT = 900
 
 # Recording settings
-RECORDING_FPS = 30
-RECORDING_FOURCC = cv2.VideoWriter_fourcc(*"MJPG")
-RECORDING_DURATION = 3  # Auto-stop after 6 seconds
+# The video fps is taken from the real capture rate when recording starts.
+# A fixed 30 fps here would make slow captures play back too fast.
+RECORDING_FPS = 30  # fallback when the capture rate cannot be measured
+RECORDING_FOURCC = cv2.VideoWriter_fourcc(*"mp4v")
+RECORDING_DURATION = 5  # Auto-stop after this many seconds
 
 # Countdown settings
 COUNTDOWN_SECONDS = 2
@@ -56,6 +62,9 @@ countdown_current = COUNTDOWN_SECONDS
 recording_start_time = 0
 video_writer = None
 current_filename = None
+
+# Rolling capture-rate estimate (last N frame timestamps)
+frame_times = deque(maxlen=30)
 
 # Auto-next states
 auto_next_timer = 0
@@ -92,6 +101,32 @@ holistic = mp_holistic.Holistic(
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
+def configure_camera(cam):
+    """Request the streaming format. FOURCC must come before the size."""
+    cam.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*CAMERA_FOURCC))
+    cam.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cam.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    cam.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+    try:
+        cam.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except cv2.error:
+        pass
+
+
+def capture_fps():
+    """Estimate the real capture rate from recent frame timestamps."""
+    if len(frame_times) >= 2:
+        elapsed = frame_times[-1] - frame_times[0]
+        if elapsed > 0:
+            return (len(frame_times) - 1) / elapsed
+    return float(RECORDING_FPS)
+
+
+def writer_fps():
+    """FPS to stamp on the video so playback matches real time."""
+    return max(1.0, min(capture_fps(), 60.0))
+
+
 def get_next_sample_number(class_name, class_dir):
     """Get the next available sample number for a class"""
     if not class_dir.exists():
@@ -186,10 +221,11 @@ def start_recording():
     filename = f"{current_class_name}_{current_sample_number:03d}.mp4"
     current_filename = RAW_VIDEO_DIR / filename
 
+    fps = writer_fps()
     video_writer = cv2.VideoWriter(
         str(current_filename),
         RECORDING_FOURCC,
-        RECORDING_FPS,
+        fps,
         (CAMERA_WIDTH, CAMERA_HEIGHT),
     )
 
@@ -210,6 +246,7 @@ def start_recording():
 
     print(f"\n🔴 RECORDING: {filename}")
     print(f"   Duration: {RECORDING_DURATION} seconds (will auto-stop)")
+    print(f"   Writing at {fps:.1f} fps (real capture rate)")
     print(f"   Progress: {samples_completed + 1}/{total_samples_to_record}")
     return True
 
@@ -378,10 +415,11 @@ print("=" * 60)
 # Open camera
 print("\n🔍 Opening camera...")
 cap = None
-for cam_idx in [1, 2]:
+for cam_idx in CAMERA_INDEX_PREFERENCE:
     print(f"Trying camera index {cam_idx}...")
     test_cap = cv2.VideoCapture(cam_idx, cv2.CAP_V4L2)
     if test_cap.isOpened():
+        configure_camera(test_cap)
         for attempt in range(5):
             ret, test_frame = test_cap.read()
             if ret and test_frame is not None:
@@ -399,13 +437,6 @@ if cap is None:
     print("\n❌ Cannot open any camera!")
     exit()
 
-# Try to disable auto exposure for consistent brightness
-# cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)  # Manual exposure mode
-# cap.set(cv2.CAP_PROP_AUTO_WB, 0)  # Disable auto white balance
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-cap.set(cv2.CAP_PROP_FPS, 30)
-
 # Warm up camera
 print("Warming up camera...")
 for i in range(10):
@@ -414,15 +445,40 @@ for i in range(10):
         print(f"   Frame {i + 1}: OK")
     time.sleep(0.05)
 
-print(f"\n✅ Camera ready! Resolution: {CAMERA_WIDTH}x{CAMERA_HEIGHT}")
+# Measure the real capture rate. The writer uses this so playback is real-time.
+print("Measuring capture rate...")
+frame_times.clear()
+measure_start = time.perf_counter()
+while time.perf_counter() - measure_start < 1.5:
+    ret, _ = cap.read()
+    if ret:
+        frame_times.append(time.perf_counter())
+
+actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+actual_fps = cap.get(cv2.CAP_PROP_FPS)
+print(
+    f"\n✅ Camera ready! Requested {CAMERA_WIDTH}x{CAMERA_HEIGHT} "
+    f"@ {CAMERA_FPS} fps ({CAMERA_FOURCC})"
+)
+print(f"   Negotiated: {actual_w}x{actual_h} @ {actual_fps:.0f} fps")
+print(f"   Real capture rate: {capture_fps():.1f} fps")
+if capture_fps() < 20:
+    print(
+        "   ⚠️ Low capture rate. Brighten the scene or the camera will "
+        "drop frames (video will still play at real speed)."
+    )
 
 # Setup recording session
 setup_recording_session()
 
 print("\n🎮 WORKFLOW:")
 print("   1. Press 'R' to start recording")
-print("   2. 3-second countdown → 6-second recording")
-print("   3. Auto-saves and auto-starts next sample after 5 seconds")
+print(
+    f"   2. {COUNTDOWN_SECONDS}-second countdown → "
+    f"{RECORDING_DURATION}-second recording"
+)
+print(f"   3. Auto-saves and auto-starts next sample after {AUTO_NEXT_DELAY} seconds")
 print("   4. Press 'N' anytime to stop the auto-next cycle")
 print("   5. Press 'C' to open camera settings (disable auto-exposure)")
 print("   6. Press 'P' to pause/resume (camera stays live, nothing is recorded)")
@@ -452,6 +508,7 @@ while cap.isOpened() and session_active:
         continue
 
     frame_counter += 1
+    frame_times.append(time.perf_counter())
     frame = cv2.flip(frame, 1)
 
     # --------------------------------------------------------
@@ -618,6 +675,16 @@ while cap.isOpened() and session_active:
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
             (255, 255, 0),
+            1,
+        )
+
+        cv2.putText(
+            split_view,
+            f"{capture_fps():.1f} fps",
+            (w_split - 200, 55),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 255, 255),
             1,
         )
 
